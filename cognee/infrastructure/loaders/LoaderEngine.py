@@ -1,3 +1,4 @@
+import asyncio
 from typing import Any
 
 import filetype
@@ -162,7 +163,14 @@ class LoaderEngine:
         # Merge with any additional kwargs (kwargs take precedence)
         merged_kwargs = {**loader_config, **kwargs}
 
-        return await loader.load(file_path, **merged_kwargs)
+        def load_in_worker() -> "str | LoaderResult":
+            # Loaders are async only so they can store their extracted text and call
+            # transcription services. Their file reads and parsers are synchronous, so
+            # the whole coroutine gets its own event loop in this worker thread rather
+            # than blocking the request loop for the duration of a large parse.
+            return asyncio.run(loader.load(file_path, **merged_kwargs))
+
+        return await asyncio.to_thread(load_in_worker)
 
     # Extensions handled only by optional document loaders, mapped to the
     # cognee extra that provides the loader. Used to turn an opaque

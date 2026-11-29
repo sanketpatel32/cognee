@@ -1,5 +1,7 @@
+import asyncio
 import os
 import shutil
+import threading
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -120,9 +122,10 @@ class LocalFileStorage(Storage):
             - overwrite (bool): If True, overwrite the existing file.
         """
         full_file_path = self._resolve_storage_path(file_path)
-        file_dir_path = full_file_path.parent
+        return await asyncio.to_thread(self._store_sync, full_file_path, data, overwrite)
 
-        await self.ensure_directory_exists(file_dir_path)
+    def _store_sync(self, full_file_path: Path, data: BinaryIO | str, overwrite: bool) -> str:
+        os.makedirs(full_file_path.parent, exist_ok=True)
 
         if overwrite or not full_file_path.exists():
             # Write-then-rename: an ``overwrite=True`` write to a key another
@@ -130,7 +133,9 @@ class LocalFileStorage(Storage):
             # design) must never be observable half-written, which an in-place
             # truncating open is. ``os.replace`` swaps atomically on the same
             # filesystem.
-            temp_file_path = full_file_path.with_name(f".{full_file_path.name}.{os.getpid()}.tmp")
+            temp_file_path = full_file_path.with_name(
+                f".{full_file_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
             try:
                 if isinstance(data, str):
                     with open(temp_file_path, mode="w", encoding="utf-8", newline="\n") as file:
@@ -193,6 +198,28 @@ class LocalFileStorage(Storage):
         parsed_storage_path = Path(self._storage_root())
         full_file_path = self._resolve_storage_path(file_path)
 
+        def open_file():
+            return self._open_sync(
+                parsed_storage_path, full_file_path, file_path, mode, *args, **kwargs
+            )
+
+        opened_file = await asyncio.to_thread(open_file)
+        file = FileBufferedReader(opened_file, name=Path(full_file_path).as_uri())
+
+        try:
+            yield file
+        finally:
+            await asyncio.to_thread(file.close)
+
+    def _open_sync(
+        self,
+        parsed_storage_path: Path,
+        full_file_path: Path,
+        file_path: str,
+        mode: str,
+        *args,
+        **kwargs,
+    ):
         # Add debug information for Windows path issues
         if not full_file_path.exists():
             # Try to provide helpful debug information
@@ -217,13 +244,7 @@ class LocalFileStorage(Storage):
                     f"Requested file: '{file_path}'"
                 )
 
-        with open(full_file_path, mode, *args, **kwargs) as file:
-            file = FileBufferedReader(file, name=Path(full_file_path).as_uri())
-
-            try:
-                yield file
-            finally:
-                file.close()
+        return open(full_file_path, mode, *args, **kwargs)
 
     async def file_exists(self, file_path: str) -> bool:
         """
@@ -239,7 +260,7 @@ class LocalFileStorage(Storage):
 
             - bool: True if the file exists, otherwise False.
         """
-        return self._resolve_storage_path(file_path).exists()
+        return await asyncio.to_thread(self._resolve_storage_path(file_path).exists)
 
     async def is_file(self, file_path: str) -> bool:
         """
@@ -255,11 +276,15 @@ class LocalFileStorage(Storage):
 
             - bool: True if the file is a regular file, otherwise False.
         """
-        return self._resolve_storage_path(file_path).is_file()
+        return await asyncio.to_thread(self._resolve_storage_path(file_path).is_file)
 
     async def get_size(self, file_path: str) -> int:
         full_file_path = self._resolve_storage_path(file_path)
-        return full_file_path.stat().st_size if full_file_path.exists() else 0
+
+        def get_size_sync() -> int:
+            return full_file_path.stat().st_size if full_file_path.exists() else 0
+
+        return await asyncio.to_thread(get_size_sync)
 
     async def ensure_directory_exists(self, directory_path: str | Path = "") -> None:
         """
@@ -274,8 +299,11 @@ class LocalFileStorage(Storage):
         """
         full_directory_path = self._resolve_storage_path(directory_path)
 
-        if not full_directory_path.exists():
-            os.makedirs(full_directory_path, exist_ok=True)
+        def ensure_directory_exists_sync() -> None:
+            if not full_directory_path.exists():
+                os.makedirs(full_directory_path, exist_ok=True)
+
+        await asyncio.to_thread(ensure_directory_exists_sync)
 
     async def copy_file(self, source_file_path: str, destination_file_path: str) -> str:
         """
@@ -295,9 +323,12 @@ class LocalFileStorage(Storage):
         """
         source_path = self._resolve_storage_path(source_file_path)
         destination_path = self._resolve_storage_path(destination_file_path)
-        await self.ensure_directory_exists(destination_path.parent)
 
-        return str(shutil.copy2(source_path, destination_path))
+        def copy_file_sync() -> str:
+            os.makedirs(destination_path.parent, exist_ok=True)
+            return str(shutil.copy2(source_path, destination_path))
+
+        return await asyncio.to_thread(copy_file_sync)
 
     async def remove(self, file_path: str) -> None:
         """
@@ -310,8 +341,11 @@ class LocalFileStorage(Storage):
         """
         full_file_path = self._resolve_storage_path(file_path)
 
-        if full_file_path.exists():
-            full_file_path.unlink()
+        def remove_sync() -> None:
+            if full_file_path.exists():
+                full_file_path.unlink()
+
+        await asyncio.to_thread(remove_sync)
 
     async def list_files(self, directory_path: str, recursive: bool = False) -> list[str]:
         """
@@ -329,31 +363,34 @@ class LocalFileStorage(Storage):
         parsed_storage_path = Path(self._storage_root())
         directory_pathlib = self._resolve_storage_path(directory_path)
 
-        if not directory_pathlib.exists() or not directory_pathlib.is_dir():
-            return []
+        def list_files_sync() -> list[str]:
+            if not directory_pathlib.exists() or not directory_pathlib.is_dir():
+                return []
 
-        files = []
+            files = []
 
-        if recursive:
-            # Use rglob for recursive search
-            for file_path in directory_pathlib.rglob("*"):
-                if file_path.is_file():
-                    # Get relative path from storage root
-                    relative_path = str(file_path.relative_to(parsed_storage_path))
-                    # Normalize path separators for consistency
-                    relative_path = relative_path.replace(os.sep, "/")
-                    files.append(relative_path)
-        else:
-            # Use iterdir for just immediate directory
-            for file_path in directory_pathlib.iterdir():
-                if file_path.is_file():
-                    # Get relative path from storage root
-                    relative_path = str(file_path.relative_to(parsed_storage_path))
-                    # Normalize path separators for consistency
-                    relative_path = relative_path.replace(os.sep, "/")
-                    files.append(relative_path)
+            if recursive:
+                # Use rglob for recursive search
+                for file_path in directory_pathlib.rglob("*"):
+                    if file_path.is_file():
+                        # Get relative path from storage root
+                        relative_path = str(file_path.relative_to(parsed_storage_path))
+                        # Normalize path separators for consistency
+                        relative_path = relative_path.replace(os.sep, "/")
+                        files.append(relative_path)
+            else:
+                # Use iterdir for just immediate directory
+                for file_path in directory_pathlib.iterdir():
+                    if file_path.is_file():
+                        # Get relative path from storage root
+                        relative_path = str(file_path.relative_to(parsed_storage_path))
+                        # Normalize path separators for consistency
+                        relative_path = relative_path.replace(os.sep, "/")
+                        files.append(relative_path)
 
-        return files
+            return files
+
+        return await asyncio.to_thread(list_files_sync)
 
     async def remove_all(self, root_path: str | None = None) -> None:
         """
@@ -371,7 +408,10 @@ class LocalFileStorage(Storage):
         """
         resolved_root_path = self._resolve_storage_path(root_path)
 
-        try:
-            shutil.rmtree(resolved_root_path)
-        except FileNotFoundError:
-            pass
+        def remove_all_sync() -> None:
+            try:
+                shutil.rmtree(resolved_root_path)
+            except FileNotFoundError:
+                pass
+
+        await asyncio.to_thread(remove_all_sync)
